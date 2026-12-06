@@ -165,9 +165,16 @@ static void load_interfaces(void)
         char a[20], b[20] = "";
         unsigned long m = 0;
         const char *bc = strstr(line, "broadcast ");
-        if (sscanf(line, " inet %19s netmask %lx", a, &m) != 2 || !strncmp(a, "127.", 4)) continue;
+        /* car 2026-12-05: the address on the ENET cable is an alias ("inet alias 10.42.0.239"), and the gateway is there */
+        if (sscanf(line, " inet %19s netmask %lx", a, &m) != 2 && sscanf(line, " inet alias %19s netmask %lx", a, &m) != 2)
+            continue;
+        if (!strncmp(a, "127.", 4)) continue;
         if (bc) sscanf(bc + 10, "%19s", b);
-        if (!b[0]) continue;
+        if (!b[0]) {   /* no broadcast in ifconfig: the directed one from address and netmask */
+            struct in_addr in;
+            in.s_addr = htonl((ntohl(inet_addr(a)) & m) | (~m & 0xFFFFFFFFUL));
+            snprintf(b, sizeof(b), "%s", inet_ntoa(in));
+        }
         snprintf(g_if[g_nif].addr, sizeof(g_if[0].addr), "%s", a);
         snprintf(g_if[g_nif].bcast, sizeof(g_if[0].bcast), "%s", b);
         g_if[g_nif++].mask = m;
@@ -239,23 +246,65 @@ static void udp_discover(char *found, size_t size, FILE *report)
     }
 }
 
-/* every host of the small (/24 and smaller) networks the head unit is on, TCP 6801: the first one that is a gateway */
+/* every host of the small (/24 and smaller) networks the head unit is on, TCP 6801: the first one that is a gateway.
+ * 64 connects at a time (a /24 in about 2 s; one by one it took 40 s and more) */
+#define SCAN_BATCH 64
 static int scan_gateway(char *ip_out, size_t size, FILE *report)
 {
     int i;
     for (i = 0; i < g_nif; ++i) {
         unsigned long net = ntohl(inet_addr(g_if[i].addr)) & g_if[i].mask, own = ntohl(inet_addr(g_if[i].addr)), h;
+        const unsigned long last = net | (~g_if[i].mask & 0xFFFFFFFFUL);
         if (g_if[i].mask < 0xFFFFFF00UL || !strncmp(g_if[i].addr, "172.16.", 7)) continue;   /* not the phone's Wi-Fi */
-        for (h = net + 1; h < (net | (~g_if[i].mask & 0xFFFFFFFFUL)); ++h) {
-            struct in_addr in;
-            int s;
-            if (h == own) continue;
-            in.s_addr = htonl(h);
-            snprintf(ip_out, size, "%s", inet_ntoa(in));
-            if ((s = connect_to(ip_out, 150)) < 0) continue;
-            close(s);
-            if (report) fprintf(report, "tcp 6801 open at %s\n", ip_out);
-            if ((s = try_gateway(ip_out, 1000)) >= 0) return s;
+        for (h = net + 1; h < last;) {
+            int socks[SCAN_BATCH], n = 0, k, s;
+            unsigned long host[SCAN_BATCH];
+            struct timeval end, now;
+            for (; h < last && n < SCAN_BATCH; ++h) {
+                struct sockaddr_in a;
+                if (h == own || (s = socket(AF_INET, SOCK_STREAM, 0)) < 0) continue;
+                memset(&a, 0, sizeof(a));
+                a.sin_family = AF_INET;
+                a.sin_port = htons(6801);
+                a.sin_addr.s_addr = htonl(h);
+                fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+                if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0 && errno != EINPROGRESS) { close(s); continue; }
+                socks[n] = s;
+                host[n++] = h;
+            }
+            gettimeofday(&end, 0);
+            end.tv_usec += 400000;
+            if (end.tv_usec >= 1000000) { end.tv_sec += 1; end.tv_usec -= 1000000; }
+            for (;;) {   /* collect the connects that complete within 400 ms */
+                fd_set set;
+                struct timeval left;
+                int top = -1;
+                FD_ZERO(&set);
+                for (k = 0; k < n; ++k) if (socks[k] >= 0) { FD_SET(socks[k], &set); if (socks[k] > top) top = socks[k]; }
+                gettimeofday(&now, 0);
+                left.tv_sec = end.tv_sec - now.tv_sec;
+                left.tv_usec = end.tv_usec - now.tv_usec;
+                if (left.tv_usec < 0) { left.tv_sec -= 1; left.tv_usec += 1000000; }
+                if (top < 0 || left.tv_sec < 0 || select(top + 1, 0, &set, 0, &left) <= 0) break;
+                for (k = 0; k < n; ++k) {
+                    int err = 0;
+                    socklen_t elen = sizeof(err);
+                    struct in_addr in;
+                    if (socks[k] < 0 || !FD_ISSET(socks[k], &set)) continue;
+                    getsockopt(socks[k], SOL_SOCKET, SO_ERROR, &err, &elen);
+                    close(socks[k]);
+                    socks[k] = -1;
+                    if (err) continue;
+                    in.s_addr = htonl(host[k]);
+                    snprintf(ip_out, size, "%s", inet_ntoa(in));
+                    if (report) fprintf(report, "tcp 6801 open at %s\n", ip_out);
+                    if ((s = try_gateway(ip_out, 1000)) >= 0) {
+                        for (k = 0; k < n; ++k) if (socks[k] >= 0) close(socks[k]);
+                        return s;
+                    }
+                }
+            }
+            for (k = 0; k < n; ++k) if (socks[k] >= 0) close(socks[k]);
         }
     }
     ip_out[0] = 0;
@@ -319,7 +368,9 @@ static int open_port(const char *arg, char *used, size_t size)
     if ((f = fopen(GATEWAY_FILE, "r"))) {
         if (fscanf(f, "%63s", ip) != 1) ip[0] = 0;
         fclose(f);
-        if (ip[0] && (s = connect_to(ip, 1500)) >= 0) { snprintf(used, size, "gateway %s", ip); return s; }
+        /* only if the gateway (10) still answers there: its address can change with the cable session */
+        if (ip[0] && (s = try_gateway(ip, 1500)) >= 0) { snprintf(used, size, "gateway %s", ip); return s; }
+        unlink(GATEWAY_FILE);
     }
     /* the head unit has no arp; its neighbours are the routing table's link-layer entries (flag L, a MAC as gateway) */
     if ((f = popen("netstat -rn -f inet 2>/dev/null", "r"))) {
@@ -337,8 +388,10 @@ static int open_port(const char *arg, char *used, size_t size)
     }
     /* iDriveDeck's gateway address on NBT EVO cars with an internal link to the gateway (source/native/src/common) */
     if ((s = try_gateway("169.254.21.3", 1000)) >= 0) { snprintf(used, size, "gateway 169.254.21.3"); return s; }
-    /* whoever answers the HSFZ vehicle identification broadcast (a gateway with an address of its own, no laptop) */
+    /* whoever answers the HSFZ vehicle identification broadcast (a gateway with an address of its own, no laptop); a
+     * gateway just woken by the cable can miss the first one */
     udp_discover(found, sizeof(found), 0);
+    if (!found[0]) udp_discover(found, sizeof(found), 0);
     for (p = strtok(found, " "); p; p = strtok(0, " "))
         if ((s = try_gateway(p, 1000)) >= 0) { snprintf(used, size, "gateway %s (broadcast)", p); return s; }
     if ((s = probe_report(ip, sizeof(ip))) >= 0) { snprintf(used, size, "gateway %s (scan)", ip); return s; }

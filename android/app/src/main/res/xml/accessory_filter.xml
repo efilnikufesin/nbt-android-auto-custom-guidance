@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the identity nbt_android_auto sends in its switch-update mode (src/android_auto/nbt_android_auto.c) -->
+<resources>
+    <usb-accessory manufacturer="biofotis" model="NbtUpdater" />
+</resources>
