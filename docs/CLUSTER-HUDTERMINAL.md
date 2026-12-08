@@ -29,6 +29,20 @@ Historical session executable names in this document have been normalized to the
 - Sender: `NavNBTHighController` (`CGuidanceViewerIcHud` / `CIcHudComm`, logical device `CHUDTerminalLogDev`). Local client `0x2033` receives acknowledgements.
 - The 6WB junction view (FPK, "TopFrame 11-13") consists of polygons, lines, circles, and bitmaps (`NBT_RLE32` Bosch / `NBT_RLE16` Conti), plus the moving position arrow ("Carsor"). Rendering is double-buffered: draw into the hidden instance while the other is visible, then swap visibility.
 
+
+## Old IC layout (6WA cluster, head-up display)
+- Cars with the older cluster (6WA) use the NBT controller's "old IC" layout (`CIcHudComm_TF1_3`; names in the binary
+  `TopFrame`, `1./2.GuidingIcon`, `1./2.DecreasingArrow`, `1./2.LaneGuidance`, ...) on the same terminal `82/00` at
+  `0x0101`, with fixed fields that exist from the start of the head unit: **1** frame 250x94, **2** street 250x27,
+  **3** distance 68x25, **4** unit 33x24, **5/6** picture 126x77, 9/10 lanes 184x17.
+- Car-verified on F45, F49 and F52 (on the F45, NBT 2020, the terminal is shown in the head-up display; also on an Entry Evo with a 6WA cluster):
+  transmission type 0; ImageGetSize `C04 [inst]` with **2 bytes** (`[inst][01]` gets ErrorAck 05), answer
+  `[inst][w u16][h u16]`; text `210 [inst][00][UTF-16BE][00 00]`; the picture buffers are presented with `204` per field
+  (`20E` does not switch the picture there); palette 0/1 empty, 2 red, 3 dark red, 4 white; filled polygons (`21D` type 03,
+  line width 0). Bitmaps (`C05`) are not shown.
+- `nbt_cluster`: `resolveLayout()` tries it right after the 6WB check, before the saved HUD layout and the text probe
+  (`oldIcLayout()`: one read-only ImageGetSize of field 5). Then it uses the HUD drawing path with these fields; outlines
+  are sent filled, open lines as thin filled bands, white is 4.
 ## Functions of FBlock `82/00`
 `FktIDs` response, 12-bit start/end pairs:
 

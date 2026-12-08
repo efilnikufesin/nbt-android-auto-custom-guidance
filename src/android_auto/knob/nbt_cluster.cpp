@@ -47,7 +47,15 @@ unsigned kLanes = 0x23, kLanesAlt = 0x24;           // flat strip at the bottom,
 unsigned kArea = 0x17, kStreet = 0x1a, kDist = 0x1b, kUnit = 0x1c, kDraw = 0x1f, kOther = 0x20, kBar = 0x35;
 bool g_hud = false;                                  // HUD layout: arrows scaled into the HUD picture
 volatile int g_hudW = 0, g_hudH = 0;                 // HUD picture area size (ImageGetSize), 0 = unknown
+volatile bool g_hudSizeError = false;                // ImageGetSize of kDraw got an ErrorAck
 unsigned g_hudFront = 0, g_hudBack = 0;              // HUD double buffer, presented by SwitchVisibility (0x20E)
+// "Old IC" layout (6WA clusters; NBT controller class CIcHudComm_TF1_3): fixed fields 1 frame, 2 street, 3 distance,
+// 4 unit, 5/6 picture. Car-verified (F45 NBT 2020, shown in the head-up display; Entry Evo with 6WA cluster): transmission
+// type 0, text 210 [inst][00][UTF-16BE][00 00], ImageGetSize C04 [inst] (2 bytes; [inst][01] gets ErrorAck 05) ->
+// [inst][w u16][h u16], buffers presented with explicit 204 (20E does not switch the picture there), palette 4 = white
+// (2 = red), filled polygons. Found by resolveLayout() before the text probe; uses the HUD drawing path (g_hud).
+bool g_oldIc = false;
+const uint8_t kOldIcWhite = 0x04;
 const int kNear = 1000;                              // metres: the maneuver arrow only from here on
 const uint8_t kColour = 0x02;                        // white in the palette test
 const uint8_t kLaneGrey = 0x0e;                      // grey in the palette test (lanes not to take)
@@ -77,10 +85,11 @@ std::vector<uint8_t> g_seenStart;                    // iDrive's own StartGuidan
 bool g_seenStartNew = false;
 uint8_t g_navPos[64]; size_t g_navPosLen = 0;       // newest fkt 243 payload (the nav unit's position)
 void put16(std::vector<uint8_t>& b, int v) { b.push_back((uint8_t)((v >> 8) & 0xff)); b.push_back((uint8_t)(v & 0xff)); }
-void send(uint16_t fkt, const std::vector<uint8_t>& data, uint32_t tx = 4) {
+void send(uint16_t fkt, const std::vector<uint8_t>& data, int tx = -1) {
     if (fkt != 0xC04 && data.size() >= 2 && data[0] == 0 && data[1] == 0) return;   // handle 0: not in this layout
     nbt::most::Msg m;
-    m.txType = tx; m.varTag = 1; m.varVal = 0;      // HUDTerminal: transmission type 4, TXControl 0 (as the NBT sets it)
+    m.txType = tx >= 0 ? (uint32_t)tx : g_oldIc ? 0 : 4;   // HUDTerminal: transmission type 4 (old IC: 0), TXControl 0
+    m.varTag = 1; m.varVal = 0;
     m.dst = kKombi; m.src = 0; m.fblock = kFb; m.inst = g_terminal; m.fkt = fkt; m.opType = 6; m.hdrTag = 0xFFFFu;
     m.data = data;
     pthread_mutex_lock(&g_mx);
@@ -143,9 +152,12 @@ void onMsg(const nbt::most::View& m, nbt::most::MsgClass cls, void*) {
     if (m.fblock != kFb || m.src != kKombi) return;
     if ((m.fkt == 0x210 || m.fkt == 0x227) && m.len >= 2 && m.data[0] == 0 && m.data[1] < 64)
         g_ans[m.fkt == 0x210 ? kAnsText : kAnsBar][m.data[1]] = m.op;
-    if (m.fkt == 0xC04 && m.op == 0xD && m.len >= 7 && (unsigned)((m.data[0] << 8) | m.data[1]) == kDraw) {
-        g_hudW = (m.data[3] << 8) | m.data[4]; g_hudH = (m.data[5] << 8) | m.data[6];   // ImageGetSize [inst][01][w][h]
+    if (m.fkt == 0xC04 && (m.op == 0xD || m.op == 0xC) && m.len >= 6 && (unsigned)((m.data[0] << 8) | m.data[1]) == kDraw) {
+        // ImageGetSize [inst][01][w][h]; old IC: [inst][w][h]
+        g_hudW = (m.data[m.len - 4] << 8) | m.data[m.len - 3]; g_hudH = (m.data[m.len - 2] << 8) | m.data[m.len - 1];
     }
+    if (m.fkt == 0xC04 && m.len >= 2 && (unsigned)((m.data[0] << 8) | m.data[1]) == kDraw && (m.op == 0xF || m.op == 0x9))
+        g_hudSizeError = true;
     if (m.op != 0xD) return;
     const long long t = nowMs();
     bool ours = false;
@@ -177,7 +189,10 @@ void onMsg(const nbt::most::View& m, nbt::most::MsgClass cls, void*) {
 
 void visible(unsigned inst, bool on) { std::vector<uint8_t> b; put16(b, inst); b.push_back(on ? 1 : 0); send(0x204, b); }
 void clearInst(unsigned inst) { std::vector<uint8_t> b; put16(b, inst); send(0x220, b); }
-void colour(unsigned inst, uint8_t c) { std::vector<uint8_t> b; put16(b, inst); b.push_back(c); send(0x21B, b); }
+void colour(unsigned inst, uint8_t c) {
+    if (g_oldIc && c == kColour) c = kOldIcWhite;    // old IC palette: 0x02 is red there
+    std::vector<uint8_t> b; put16(b, inst); b.push_back(c); send(0x21B, b);
+}
 void lineWidth(unsigned inst, uint8_t w) { std::vector<uint8_t> b; put16(b, inst); b.push_back(w); send(0x219, b); }
 void bar(int value) {
     std::vector<uint8_t> b; put16(b, kBar);
@@ -185,7 +200,10 @@ void bar(int value) {
     b.push_back(2); send(0x227, b);
 }
 // SwitchVisibility (car 2026-11-27 capture): iDrive presents the picture by swapping the two buffers; b becomes visible
-void switchVis(unsigned a, unsigned b) { std::vector<uint8_t> x; put16(x, a); put16(x, b); send(0x20E, x); }
+void switchVis(unsigned a, unsigned b) {
+    if (g_oldIc) { visible(b, true); visible(a, false); return; }   // old IC: 20E does not switch the picture, 204 does
+    std::vector<uint8_t> x; put16(x, a); put16(x, b); send(0x20E, x);
+}
 // UTF-8 -> ISO-8859-15 (Latin-1 range directly, the euro sign, everything else '?')
 std::string toIso(const std::string& s) {
     std::string o;
@@ -203,7 +221,13 @@ std::string toIso(const std::string& s) {
     return o;
 }
 void text(unsigned inst, const std::string& iso) {
-    std::vector<uint8_t> b; put16(b, inst); b.push_back(1);          // 01 = ISO-8859-15 (car-verified, umlauts ok)
+    std::vector<uint8_t> b; put16(b, inst);
+    if (g_oldIc) {                                   // old IC: 00 = UTF-16BE, two zero bytes at the end
+        b.push_back(0);
+        for (size_t i = 0; i < iso.size(); ++i) put16(b, (uint8_t)iso[i] == 0xA4 ? 0x20AC : (uint8_t)iso[i]);
+        b.push_back(0); b.push_back(0); send(0x210, b); return;
+    }
+    b.push_back(1);                                  // 01 = ISO-8859-15 (car-verified, umlauts ok)
     for (size_t i = 0; i < iso.size(); ++i) b.push_back((uint8_t)iso[i]);
     b.push_back(0); send(0x210, b);
 }
@@ -212,7 +236,26 @@ void text(unsigned inst, const std::string& iso) {
 struct Pt { int x, y; };
 unsigned g_item = 0x80;
 unsigned g_inst = kDraw;                             // instance the polygons go to
+void polylineRaw(const std::vector<Pt>& p, int type);
+// old IC: filled polygons. A closed outline is sent filled; an open line becomes thin filled bands.
 void polyline(const std::vector<Pt>& p, int type) {
+    if (!g_oldIc || type != 2 || p.size() < 2) { polylineRaw(p, type); return; }
+    if (p.size() > 3 && p.front().x == p.back().x && p.front().y == p.back().y) {
+        std::vector<Pt> q(p.begin(), p.end() - 1); polylineRaw(q, 3); return;
+    }
+    for (size_t i = 0; i + 1 < p.size(); ++i) {
+        const double dx = p[i + 1].x - p[i].x, dy = p[i + 1].y - p[i].y, l = sqrt(dx * dx + dy * dy);
+        if (l <= 0) continue;
+        const double nx = -dy / l * 3, ny = dx / l * 3;
+        std::vector<Pt> q(4);
+        q[0].x = (int)floor(p[i].x + nx + 0.5); q[0].y = (int)floor(p[i].y + ny + 0.5);
+        q[1].x = (int)floor(p[i + 1].x + nx + 0.5); q[1].y = (int)floor(p[i + 1].y + ny + 0.5);
+        q[2].x = (int)floor(p[i + 1].x - nx + 0.5); q[2].y = (int)floor(p[i + 1].y - ny + 0.5);
+        q[3].x = (int)floor(p[i].x - nx + 0.5); q[3].y = (int)floor(p[i].y - ny + 0.5);
+        polylineRaw(q, 3);
+    }
+}
+void polylineRaw(const std::vector<Pt>& p, int type) {
     std::vector<uint8_t> b; put16(b, g_inst); put16(b, g_item++); b.push_back((uint8_t)type); b.push_back((uint8_t)p.size());
     for (size_t i = 0; i < p.size(); ++i) {
         Pt q = p[i];
@@ -295,6 +338,11 @@ void roundabout(double exitDeg, const std::string& others = "") {
     std::vector<Pt> ring;
     for (int i = 0; i <= 16; ++i) { V p = atS(c, i * 22.5, 24); ring.push_back(P(p.x, p.y)); }
     polyline(ring, 2);
+    if (g_oldIc) {                                   // filled there: the middle in colour 0 (empty) leaves the ring
+        std::vector<Pt> hole;
+        for (int i = 0; i < 16; ++i) { V p = atS(c, i * 22.5, 17); hole.push_back(P(p.x, p.y)); }
+        colour(g_inst, 0); polylineRaw(hole, 3); colour(g_inst, kColour);
+    }
     std::vector<Pt> inl; inl.push_back(P(116 - kHalf, Y(172))); inl.push_back(P(116 - kHalf, Y(116) + 24 * kStretch));
     polyline(inl, 2);
     std::vector<Pt> inr; inr.push_back(P(116 + kHalf, Y(172))); inr.push_back(P(116 + kHalf, Y(116) + 24 * kStretch));
@@ -844,19 +892,39 @@ void useHud(unsigned panel, unsigned pic, unsigned street, unsigned dist, unsign
     g_inst = kDraw;
     printf("[cluster] HUD layout (%s): panel %02X picture %02X/%02X texts %02X %02X %02X bar %02X\n", how, kArea, kDraw,
            kOther, kStreet, kDist, kUnit, kBar);
-    FILE* f = fopen(kLayoutFile, "w");
+    FILE* f = g_oldIc ? 0 : fopen(kLayoutFile, "w");   // old IC: fixed fields, found again at every start
     if (f) { fprintf(f, "%x %x %x %x %x %x\n", kArea, kDraw, kStreet, kDist, kUnit, kBar); fclose(f); }
     // ask the HUD picture area its size so the arrow is scaled to fill it (car 2026-11-27)
     g_hudW = g_hudH = 0;
-    { std::vector<uint8_t> b; put16(b, kDraw); b.push_back(1); send(0xC04, b); }
+    { std::vector<uint8_t> b; put16(b, kDraw); if (!g_oldIc) b.push_back(1); send(0xC04, b); }
     for (int i = 0; i < 100 && !g_stop && !g_hudW; ++i) usleep(15000);
     printf("[cluster] HUD picture %02X size %dx%d\n", kDraw, g_hudW, g_hudH);
     if (g_hudW <= 0 || g_hudH <= 0) { g_hudW = g_hudH = 128; }   // the polygon surface reports 0x0; its coords reach 127
     g_hudFront = kOther; g_hudBack = kDraw;
 }
-// the 6WB cluster's fixed set when its street field answers; else the saved HUD layout if its texts answer; else probed
+// old IC (6WA): its picture field 5 answers the 2-byte ImageGetSize (read only); then the fixed fields 1..6
+bool oldIcLayout() {
+    const unsigned pic = kDraw;
+    kDraw = 5;
+    for (int round = 0; round < 2 && !g_stop; ++round) {
+        g_hudW = g_hudH = 0; g_hudSizeError = false;
+        { std::vector<uint8_t> b; put16(b, 5); send(0xC04, b, 0); }
+        for (int i = 0; i < 100 && !g_stop && !g_hudW && !g_hudSizeError; ++i) usleep(15000);
+        if (g_hudW > 0 && g_hudH > 0) {
+            g_oldIc = true;
+            useHud(0, 5, 2, 3, 4, 0, "old IC (6WA)");   // the frame (field 1) is left as it is
+            return true;
+        }
+        if (g_hudSizeError) break;
+    }
+    kDraw = pic;
+    return false;
+}
+// the 6WB cluster's fixed set when its street field answers; else the old IC (6WA) fields; else the saved HUD layout if
+// its texts answer; else probed
 bool resolveLayout(char* how, size_t n) {
     if (textOk(0x1A)) { snprintf(how, n, "6WB cluster layout"); return true; }
+    if (oldIcLayout()) { snprintf(how, n, "old IC (6WA) fields 1..6, picture %dx%d", g_hudW, g_hudH); return true; }
     unsigned v[6];
     FILE* f = fopen(kLayoutFile, "r");
     if (f) {
@@ -892,6 +960,7 @@ bool resolveLayout(char* how, size_t n) {
 // iDrive's own route drew: take its panel and picture; the texts sit 8, 9 and 12 above the picture, as in the probe
 // (car 2026-11-30: iDrive's own text writes went to 0E 0F 11, taking those hid the distance)
 void adoptLearned() {
+    if (g_oldIc) return;                             // old IC: fixed fields 1..6
     const Learned L = g_learn;
     if (!L.panel || !L.picA || L.picA + 12 >= 0x30) return;
     if (g_hud && kArea == L.panel && kDraw == L.picA) return;
@@ -1214,8 +1283,8 @@ int main(int argc, char** argv) {
                 printf("[cluster] big arrow: type %d (%lld m) exit %d, next: type %d '%s'\n", big, n.dist, n.exit, n.type2, n.road2.c_str());
                 const unsigned buf = g_hud ? g_hudBack : kDraw;   // HUD: draw into the hidden buffer, then swap it in
                 g_inst = buf;
-                clearInst(buf); g_item = 0x80;
-                colour(buf, kColour); lineWidth(buf, g_hud ? kHudLine : kLine);
+                clearInst(buf); g_item = g_oldIc ? 0 : 0x80;
+                colour(buf, kColour); lineWidth(buf, g_oldIc ? 0 : g_hud ? kHudLine : kLine);
                 std::vector<Lane> lanes = parseLanes(n.lanes);
                 g_dy = 0;                                 // lanes have their own strip now
                 drawManeuver(big, n.hasAngle, n.angle, n.exits);
@@ -1226,7 +1295,7 @@ int main(int argc, char** argv) {
                 if (g_hud) {                              // present the just-drawn buffer, iDrive-style (SwitchVisibility)
                     switchVis(g_hudFront, buf);
                     // iDrive follows every swap with 205 [panel][01]; without it the HUD shows no arrow (car 2026-11-30)
-                    { std::vector<uint8_t> b; put16(b, kArea); b.push_back(1); send(0x205, b); }
+                    if (!g_oldIc) { std::vector<uint8_t> b; put16(b, kArea); b.push_back(1); send(0x205, b); }
                     // car 2026-11-30: from the build with 205 on, the distance number was gone: show the texts again after it
                     visible(kStreet, true); visible(kUnit, true);
                     shownStreet = shownDist = shownUnit = "\x01";
@@ -1269,7 +1338,7 @@ int main(int argc, char** argv) {
             if (!sh.empty()) street = fitStreet(toIso(withoutShield(n.road, sh)));
             // HUD: number and unit together in the unit field (see useHud)
             std::string distField = dist, unitField = unit;
-            if (g_hud) {
+            if (g_hud && !g_oldIc) {                      // old IC: distance and unit in their own fields 3 and 4
                 unitField = dist.empty() ? "" : dist + " " + unit;
                 // the HUD shows 5 characters at most ("77 yd" ok, "4.6 mi" stayed empty, "593 yd" split): squeeze
                 if (unitField.size() > 5) unitField = dist + unit;
@@ -1278,7 +1347,7 @@ int main(int argc, char** argv) {
                 distField.clear();
             }
             if (street != shownStreet) {
-                if (shownStreet != "\x01") printf("[cluster] street '%s', distance '%s'\n", street.c_str(), (g_hud ? unitField : distField).c_str());
+                if (shownStreet != "\x01") printf("[cluster] street '%s', distance '%s'\n", street.c_str(), (g_hud && !g_oldIc ? unitField : distField).c_str());
                 text(kStreet, street); shownStreet = street;
             }
             if (distField != shownDist) { text(kDist, distField); shownDist = distField; }
